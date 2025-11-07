@@ -52,14 +52,14 @@ from app.services.nl_query_executor import NLQueryExecutor  # noqa: E402
 
 
 class FakeLLM:
-    def __init__(self, expected_sql: str) -> None:
-        self.expected_sql = expected_sql
+    def __init__(self, sql_to_return: str) -> None:
+        self.sql_to_return = sql_to_return
         self.prompts: List[str] = []
 
     def complete(self, prompt: str) -> str:
         self.prompts.append(prompt)
         assert "portfolios" in prompt
-        return json.dumps({"sql": self.expected_sql})
+        return json.dumps({"sql": self.sql_to_return, "params": {}})
 
 
 class NLQueryExecutorIntegrationTest(unittest.TestCase):
@@ -98,6 +98,40 @@ class NLQueryExecutorIntegrationTest(unittest.TestCase):
         self.assertEqual(result["rows"], fake_rows)
         self.assertEqual(len(llm.prompts), 1)
         self.assertIn(user_question, llm.prompts[0])
+
+    def test_post_processing_replaces_portfolio_name_column(self) -> None:
+        client = TestClient(app)
+        user_question = "Portfolio returns between two dates"
+        llm_sql = (
+            "SELECT portfolios.id, portfolios.portfolio_name, returns.return_value "
+            "FROM portfolios JOIN returns ON portfolios.id = returns.portfolio_id"
+        )
+        expected_sql = (
+            "SELECT portfolios.id, portfolios.title, returns.return_value "
+            "FROM portfolios JOIN returns ON portfolios.id = returns.portfolio_id"
+        )
+        fake_rows: List[Dict[str, Any]] = [{"id": 1, "title": "Fund", "return_value": 0.01}]
+
+        def fake_execute_sql(query: str, params: Dict[str, Any] | None = None) -> List[Dict[str, Any]]:
+            if "information_schema.columns" in query:
+                return [
+                    {"table_name": "portfolios", "column_name": "id", "data_type": "integer"},
+                    {"table_name": "portfolios", "column_name": "title", "data_type": "text"},
+                    {"table_name": "returns", "column_name": "return_value", "data_type": "numeric"},
+                    {"table_name": "returns", "column_name": "portfolio_id", "data_type": "integer"},
+                ]
+            self.assertEqual(expected_sql, query)
+            return fake_rows
+
+        llm = FakeLLM(llm_sql)
+
+        with patch("app.routes.execute_sql", side_effect=fake_execute_sql), \
+             patch("app.services.schema_metadata.execute_sql", side_effect=fake_execute_sql):
+            executor = NLQueryExecutor(client, llm)
+            result = executor.run(user_question)
+
+        self.assertEqual(result["sql"], expected_sql)
+        self.assertEqual(result["rows"], fake_rows)
 
 
 if __name__ == "__main__":  # pragma: no cover
